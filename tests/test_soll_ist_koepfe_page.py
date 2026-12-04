@@ -1,4 +1,4 @@
-from pathlib import Path
+﻿from pathlib import Path
 import importlib.util
 import io
 import sys
@@ -81,13 +81,58 @@ def test_build_soll_ist_pivot_raw_logic_delegates_to_engine(monkeypatch):
     assert result[4] == "Nicht gefunden"
 
 
+def test_heads_matrix_uses_same_filtered_reporting_positions_as_mak(monkeypatch):
+    module = _load_compact_page_module()
+    rows = pd.DataFrame([
+        {"Organisationseinheit": "A", "Planstellennr": "1", "Personalnummer": "10",
+         "Is_Vacant": False, "Is_Excluded": False, "Sollarbeitszeit": 1.0,
+         "Soll_FTE": 1.0, "MAK_Reporting": 0.6, "TrfGr": "E9A",
+         "Bewertung Tarifgruppe": "E9A", "Text Gehaltsband": "E9A"},
+        {"Organisationseinheit": "A", "Planstellennr": "2", "Personalnummer": None,
+         "Is_Vacant": True, "Is_Excluded": False, "Sollarbeitszeit": 1.0,
+         "Soll_FTE": 1.0, "MAK_Reporting": 0.0, "TrfGr": None,
+         "Bewertung Tarifgruppe": "E9A", "Text Gehaltsband": "E9A"},
+        {"Organisationseinheit": "A", "Planstellennr": "3", "Personalnummer": None,
+         "Is_Vacant": True, "Is_Excluded": True, "Sollarbeitszeit": 1.0,
+         "Soll_FTE": 1.0, "MAK_Reporting": 0.0, "TrfGr": None,
+         "Bewertung Tarifgruppe": "E9A", "Text Gehaltsband": "E9A"},
+        {"Organisationseinheit": "A", "Planstellennr": "1", "Personalnummer": "10",
+         "Is_Vacant": False, "Is_Excluded": False, "Sollarbeitszeit": 1.0,
+         "Soll_FTE": 1.0, "MAK_Reporting": 0.6, "TrfGr": "E9A",
+         "Bewertung Tarifgruppe": "E9A", "Text Gehaltsband": "E9A"},
+        {"Organisationseinheit": "A", "Planstellennr": "5", "Personalnummer": "12",
+         "Is_Vacant": False, "Is_Excluded": False, "Sollarbeitszeit": 0.01,
+         "Soll_FTE": 0.01, "MAK_Reporting": 0.0, "TrfGr": "E9A",
+         "Bewertung Tarifgruppe": "E9A", "Text Gehaltsband": "E9A"},
+        {"Organisationseinheit": "B", "Planstellennr": "4", "Personalnummer": "11",
+         "Is_Vacant": False, "Is_Excluded": False, "Sollarbeitszeit": 1.0,
+         "Soll_FTE": 1.0, "MAK_Reporting": 1.0, "TrfGr": "E10",
+         "Bewertung Tarifgruppe": "E10", "Text Gehaltsband": "E10"},
+    ])
+    rows["Soll_Cost_Year"] = 0.0
+    rows["Total_Cost_Year"] = 0.0
+    selected = rows.loc[rows.Organisationseinheit.eq("A")].copy()
+    monkeypatch.setattr(module, "build_soll_ist_koepfe_result",
+                        lambda **kwargs: (_ for _ in ()).throw(AssertionError("raw source loaded")))
+    result = module._build_soll_ist_koepfe_from_snapshot(selected)
+    mak = module.build_compact_compensation_planlevel_df(selected)
+    assert result["summary"]["regular_total"] == int(mak.SOLL_Planstellen_View.sum()) == 2
+    assert result["pivot"].loc["E9A", "Gesamt"] == 2
+    assert result["pivot"].loc["E9A", "E9A"] == 1
+    assert result["pivot"].loc["E9A", "Unbesetzt"] == 1
+    # The leading MAK calculation retains the 0.01 nominal capacity while its
+    # plan-position head count excludes that technical row.
+    assert float(mak.SOLL_MAK_View.sum()) == pytest.approx(2.01)
+    assert float(mak.IST_MAK.sum()) == 0.6
+
+
 def test_render_ist_soll_koepfe_tab_uses_raw_logic_kpis_and_control_captions(monkeypatch):
     module = _load_compact_page_module()
     raw_result = _sample_raw_logic_result()
 
     captured = {"kpi_calls": [], "captions": [], "downloads": 0, "dataframes": 0, "plots": 0}
 
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: captured["kpi_calls"].append(kpis))
     monkeypatch.setattr(module, "lazy_excel_download_button_compat", lambda **kwargs: captured.__setitem__("downloads", captured["downloads"] + 1))
     monkeypatch.setattr(module, "apply_legend_bottom", lambda fig: fig)
@@ -129,8 +174,8 @@ def test_render_ist_soll_koepfe_tab_uses_raw_logic_kpis_and_control_captions(mon
     assert captured["dataframes"] >= 1
     assert captured["plots"] >= 1
     joined_captions = "\n".join(captured["captions"])
-    assert "Roh-nahe Kontrolllogik" in joined_captions
-    assert "Kontrollsummen 0,01-Fälle" in joined_captions
+    assert "Reporting-Sicht" in joined_captions
+    assert "Kontrollsummen technischer Stellen" in joined_captions
 
 
 def test_soll_eg_band_label_handles_missing_values():
@@ -541,7 +586,7 @@ def test_render_ist_soll_koepfe_tab_shows_explicit_band_matrix(monkeypatch):
     dataframe_calls = []
     subheaders = []
 
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: None)
     monkeypatch.setattr(module, "download_button_compat", lambda **kwargs: None)
     monkeypatch.setattr(module, "apply_legend_bottom", lambda fig: fig)
@@ -606,7 +651,7 @@ def test_render_ist_soll_koepfe_tab_detail_kpi_percentages_match_donut_denominat
     raw_result = (pivot, ["E9A"], ["E5", "E9A", "E12"], "Unbesetzt", "Nicht gefunden", work_df, 0, pd.Series(dtype=int), summary)
 
     kpi_calls = []
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: kpi_calls.append(kpis))
     monkeypatch.setattr(module, "download_button_compat", lambda **kwargs: None)
     monkeypatch.setattr(module, "apply_legend_bottom", lambda fig: fig)
@@ -640,7 +685,7 @@ def test_render_ist_soll_koepfe_tab_detail_section_uses_band_based_selection(mon
     selectbox_options = {}
     kpi_calls = []
 
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: kpi_calls.append(kpis))
     monkeypatch.setattr(module, "download_button_compat", lambda **kwargs: None)
     monkeypatch.setattr(module, "apply_legend_bottom", lambda fig: fig)
@@ -707,7 +752,7 @@ def test_render_ist_soll_koepfe_tab_detail_breakdown_shows_oe_and_type_for_selec
     plotly_calls = []
     radio_calls = {}
 
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: None)
     monkeypatch.setattr(module, "download_button_compat", lambda **kwargs: None)
     monkeypatch.setattr(module, "apply_legend_bottom", lambda fig: fig)
@@ -781,7 +826,7 @@ def test_render_ist_soll_koepfe_tab_detail_breakdown_colors_link_oe_and_type_cha
     raw_result = (pivot, ["E11"], ["E5", "E9A", "E10", "E11", "E12"], "Unbesetzt", "Nicht gefunden", work_df, 0, pd.Series(dtype=int), summary)
 
     plotly_calls = []
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: None)
     monkeypatch.setattr(module, "download_button_compat", lambda **kwargs: None)
     monkeypatch.setattr(module, "apply_legend_bottom", lambda fig: fig)
@@ -854,7 +899,7 @@ def test_render_ist_soll_koepfe_tab_hover_shows_direction_split_for_outside_rang
     raw_result = (pivot, ["E11"], ["E5", "E9A", "E10", "E11", "E12"], "Unbesetzt", "Nicht gefunden", work_df, 0, pd.Series(dtype=int), summary)
 
     plotly_calls = []
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: None)
     monkeypatch.setattr(module, "download_button_compat", lambda **kwargs: None)
     monkeypatch.setattr(module, "apply_legend_bottom", lambda fig: fig)
@@ -920,7 +965,7 @@ def test_render_ist_soll_koepfe_tab_detail_excel_export_matches_charts_and_hover
     raw_result = (pivot, ["E11"], ["E5", "E9A", "E10", "E11", "E12"], "Unbesetzt", "Nicht gefunden", work_df, 0, pd.Series(dtype=int), summary)
 
     downloads = []
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: None)
 
     def _capture_lazy_download(**kwargs):
@@ -995,7 +1040,7 @@ def test_render_ist_soll_koepfe_tab_hover_omits_direction_split_for_single_categ
     raw_result = _sample_raw_logic_result()
 
     plotly_calls = []
-    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True: raw_result)
+    monkeypatch.setattr(module, "_build_soll_ist_pivot_raw_logic", lambda use_max_eg=True, snapshot_df=None: raw_result)
     monkeypatch.setattr(module, "render_kpi_cards_styled", lambda kpis: None)
     monkeypatch.setattr(module, "download_button_compat", lambda **kwargs: None)
     monkeypatch.setattr(module, "apply_legend_bottom", lambda fig: fig)
@@ -1027,7 +1072,7 @@ def test_render_ist_soll_koepfe_tab_never_shows_toggle(monkeypatch):
     module = _load_compact_page_module()
     captured = {"use_max_eg": None}
 
-    def fake_raw_logic(use_max_eg=True):
+    def fake_raw_logic(use_max_eg=True, snapshot_df=None):
         captured["use_max_eg"] = use_max_eg
         return _sample_raw_logic_result()
 
@@ -1063,7 +1108,7 @@ def test_render_ist_soll_koepfe_tab_warns_on_missing_tariff_group(monkeypatch):
     monkeypatch.setattr(
         module,
         "_build_soll_ist_pivot_raw_logic",
-        lambda use_max_eg=True: (None, [], [], "Unbesetzt", "Nicht gefunden", pd.DataFrame(), 0, pd.Series(dtype=int), {}),
+        lambda use_max_eg=True, snapshot_df=None: (None, [], [], "Unbesetzt", "Nicht gefunden", pd.DataFrame(), 0, pd.Series(dtype=int), {}),
     )
     monkeypatch.setattr(module.st, "toggle", lambda *args, **kwargs: True)
     monkeypatch.setattr(module.st, "warning", lambda text, *args, **kwargs: warnings.append(text))

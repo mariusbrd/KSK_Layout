@@ -94,7 +94,7 @@ def build_simulation_event_summary(context: dict, *, expected_run_signature: str
     summary["stock_reconciliation"] = build_departure_stock_bridge(
         context, events, expected_run_signature=expected_run_signature,
         stock_metric_provider=grouped_stock_metrics if use_preaggregated_stock else None)
-    columns = ["PersNr", "GebDatum", "Organisationseinheit", "Planstelle", "Planstellennr", "Is_Vacant", "Is_Excluded",
+    columns = ["PersNr", "GebDatum", "Organisationseinheit", "OE-Cluster", "Planstelle", "Planstellennr", "Is_Vacant", "Is_Excluded",
                "Exclusion_Group", "MAK_Reporting", "MAK_Calculated", "Personen_MAK_Source", "Personen_MAK",
                "BsGrd_Source", "BsGrd", "Allocation_Weight", "Soll_FTE", "Status kundenindividuell",
                "Ist_Azubi", "ATZ_Status", "ist_atz_fr"]

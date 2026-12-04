@@ -151,6 +151,31 @@ def _annual_stocks(snapshot, atz, start, end, product, observed, source, bundle,
         annual_baselines, transitions, position_observer=position_observer)
 
 
+def _intermediate_age_snapshot(snapshot, atz, start, date, product, source, bundle, prepare):
+    """Build the actual occupied position rows after departures through ``date``."""
+    from utils.monte_carlo_filtered_org import SNAPSHOT_COLUMNS
+
+    events = product.abgaenge_result["events_person_level"]
+    if not events.empty:
+        dated = events.loc[pd.to_datetime(events["event_date"]).dt.normalize().le(date)]
+    else:
+        dated = events
+    people = engine._prepare_employee_forecast_base(snapshot, atz, start)
+    people = engine._apply_attrition_events_to_employee_state(people, dated)
+    status = engine._resolve_atz_status_map(
+        product.abgaenge_result["tables"]["atz_pivot"], date)
+    base = engine._update_existing_rows(snapshot, people, date, status)
+    stock = engine._finalize_future_snapshot(
+        base, date, active_cluster_source=source,
+        cluster_mapping_bundle=bundle, stock_only=True)
+    baseline = sync_original_position_oe(prepare(stock), snapshot, people)
+    mapped = apply_clusters_to_snapshot_from_source(
+        baseline, source, mapping_bundle=bundle)
+    baseline["OE-Cluster"] = mapped["OE-Cluster"].to_numpy()
+    return baseline.loc[:, [column for column in SNAPSHOT_COLUMNS
+                            if column in baseline]].copy()
+
+
 def run_product_seed(index: int, attrition: dict, accession: dict,
                      payload: dict[str, Any], *, include_ist_charts: bool = False,
                      detail_sink=None) -> dict:
@@ -280,6 +305,16 @@ def run_product_seed(index: int, attrition: dict, accession: dict,
                 pickle.dumps(prepared.loc[:, [column for column in SNAPSHOT_COLUMNS
                                               if column in prepared]].copy(),
                              protocol=pickle.HIGHEST_PROTOCOL), level=1)
+            intermediate_date = pd.Timestamp(2031, 12, 31)
+            if start < intermediate_date < end and all(
+                    accession.get(name, {}).get("active") is False
+                    for name in ("azubi", "trainee", "new_hires")):
+                intermediate = _intermediate_age_snapshot(
+                    snapshot, atz, start, intermediate_date, product,
+                    source, bundle, _compact_prepare())
+                packet["org_intermediate_age_version"] = 1
+                packet["org_intermediate_age_snapshot"] = zlib.compress(
+                    pickle.dumps(intermediate, protocol=pickle.HIGHEST_PROTOCOL), level=1)
             departures = _enrich_event_filter_dimensions(
                 product.abgaenge_result["events_person_level"], snapshot)
             packet["org_departure_events_version"] = 1

@@ -304,6 +304,53 @@ def test_cluster_stock_zip_button_and_each_workbook_scope(monkeypatch):
                                 "Einzellauf"].iloc[0] == cluster
 
 
+def test_bulk_zip_adds_2031_tables_from_same_long_run(monkeypatch):
+    from utils import org_yearly_view_export as export
+    from utils import monte_carlo_filtered_org as filtered
+    from utils import org_yearly_summary_export as overview
+    from utils import org_yearly_scenario_export as slides
+
+    seen = []
+    monkeypatch.setattr(filtered, "decode_snapshot", lambda blob: pd.DataFrame())
+    monkeypatch.setattr(overview, "build_oe_summary", lambda *args, **kwargs:
+                        (seen.append(("summary", kwargs.get("horizon_date"),
+                                      tuple(args[1]["organizations"]))) or pd.DataFrame()))
+    monkeypatch.setattr(slides, "build_scenario_stock_slide", lambda *args, **kwargs:
+                        (seen.append(("slide", tuple(args[1]["years"]),
+                                      tuple(args[1]["organizations"]))) or pd.DataFrame()))
+    monkeypatch.setattr(export, "prepare_yearly_view_export", lambda *args, **kwargs:
+                        ({"Zusammenfassung": pd.DataFrame(),
+                          "Bestand_Folienvorlage_MAK": pd.DataFrame()}, {}))
+    monkeypatch.setattr(export, "build_org_simulation_export_bytes",
+                        lambda tables, context: ",".join(tables).encode())
+    ensemble = {"count": 2, "org_intermediate_age_version": 1,
+                "org_intermediate_age_snapshots": [b"a", b"b"],
+                "org_filter_snapshots": [b"c", b"d"],
+                "statistics": {"annual_stock_samples": [
+                    ("2031-12-31", level, "A", metric, [1.0, 1.0])
+                    for level in ("Organisationseinheit", "OE-Cluster")
+                    for metric in ("heads", "mak")],
+                    "departure_stock_samples": [
+                        ("2031-12-31", "OE-Cluster", "A", "mak", [1.0, 2.0])]}}
+    summary = {"metadata": {"target_date": pd.Timestamp(2036, 12, 31)},
+               "stock_reconciliation": {"annual": pd.DataFrame({"Jahr": [2027, 2031, 2036]})}}
+    view = {"level": "OE-Cluster", "organizations": ["A", "B"], "years": [2036]}
+    with ZipFile(BytesIO(build_yearly_oe_bulk_zip(
+            summary, view, stock=True, monte_carlo_ensemble=ensemble))) as archive:
+        assert len(archive.namelist()) == 3
+        for name in archive.namelist():
+            content = archive.read(name).decode()
+            assert "Zusammenfassung_2031" in content
+            assert "Bestand_MAK_2031" in content
+    assert ("summary", pd.Timestamp(2031, 12, 31), ("A", "B")) in seen
+    assert ("slide", (2027, 2031, 2036), ("A", "B")) in seen
+    assert ("slide", (2027, 2031, 2036), ("A",)) in seen
+    assert ("slide", (2027, 2031, 2036), ("B",)) in seen
+    ensemble.pop("org_intermediate_age_snapshots")
+    with pytest.raises(ValueError, match="Monte-Carlo-Simulation bitte neu berechnen"):
+        build_yearly_oe_bulk_zip(summary, view, stock=True, monte_carlo_ensemble=ensemble)
+
+
 def test_event_bulk_zip_keeps_each_oe_year_matrix_separate():
     summary = build_simulation_event_summary(_bridge_context("atz_ruhend"), expected_run_signature="a")
     source = summary["annual_oe"]

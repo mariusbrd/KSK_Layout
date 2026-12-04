@@ -3143,7 +3143,8 @@ def render_compensation_band_fit_section(
 @st.cache_data
 def create_comparison_chart(df: pd.DataFrame, dimension_col: str,
                              title: str = "",
-                             print_mode: bool = False) -> go.Figure:
+                             print_mode: bool = False,
+                             decimals: int = 1) -> go.Figure:
     """Erstellt ein Vergleichs-Balkendiagramm für IST vs SOLL mit allen Datenpunkten."""
     chart_df = df.copy().iloc[::-1]
     n_bars = len(chart_df)
@@ -3158,7 +3159,7 @@ def create_comparison_chart(df: pd.DataFrame, dimension_col: str,
         name="IST",
         orientation="h",
         marker=dict(color="#0088DE"),
-        text=chart_df["IST"].apply(lambda x: f"{x:,.1f}".replace(",", ".")),
+        text=chart_df["IST"].apply(lambda x: format_number(x, decimals)),
         textposition="outside",
         textfont=dict(size=10)
     ))
@@ -3171,7 +3172,7 @@ def create_comparison_chart(df: pd.DataFrame, dimension_col: str,
             name="SOLL",
             orientation="h",
             marker=dict(color="#E94D3A"),
-            text=chart_df["SOLL"].apply(lambda x: f"{x:,.1f}".replace(",", ".")),
+            text=chart_df["SOLL"].apply(lambda x: format_number(x, decimals)),
             textposition="outside",
             textfont=dict(size=10)
         ))
@@ -3196,6 +3197,172 @@ def create_comparison_chart(df: pd.DataFrame, dimension_col: str,
 
 
     return fig
+
+
+def _build_oe_soll_ist_comparison(snapshot_df: pd.DataFrame, dimension: str,
+                                  metric: str) -> pd.DataFrame:
+    """Aggregate the validated reporting basis for OE/cluster Soll-Ist charts."""
+    if dimension not in {"Organisationseinheit", "OE-Cluster"}:
+        raise ValueError(f"Unsupported dimension: {dimension}")
+    if metric not in {"MAK", "Köpfe"}:
+        raise ValueError(f"Unsupported metric: {metric}")
+    comp = build_compact_compensation_planlevel_df(snapshot_df)
+    if comp.empty or dimension not in comp.columns:
+        return pd.DataFrame(columns=[dimension, "IST", "SOLL", "Delta"])
+    ist_col, soll_col = (("IST_MAK", "SOLL_MAK_View") if metric == "MAK"
+                         else ("IST_Kopf", "SOLL_Planstellen_View"))
+    grouped = comp.assign(**{
+        dimension: comp[dimension].fillna("Nicht zugeordnet").astype(str).str.strip()
+            .replace("", "Nicht zugeordnet")
+    }).groupby(dimension, as_index=False)[[ist_col, soll_col]].sum()
+    result = grouped.rename(columns={ist_col: "IST", soll_col: "SOLL"})
+    result["Delta"] = result["IST"] - result["SOLL"]
+    return result.sort_values(dimension, kind="stable").reset_index(drop=True)
+
+
+def _select_oe_soll_ist_chart_rows(result: pd.DataFrame, dimension: str,
+                                    *, sort_by: str = "SOLL absteigend",
+                                    search: str = "", limit: int | None = 20) -> pd.DataFrame:
+    """Select visual rows only; the full result remains available for the table."""
+    if sort_by == "SOLL absteigend":
+        ordered = result.sort_values(["SOLL", dimension], ascending=[False, True], kind="stable")
+    elif sort_by == "Größte Unterdeckung":
+        ordered = result.sort_values(["Delta", dimension], ascending=[True, True], kind="stable")
+    elif sort_by == "Name A–Z":
+        ordered = result.sort_values(dimension, kind="stable")
+    else:
+        raise ValueError(f"Unsupported sort order: {sort_by}")
+    if search.strip():
+        ordered = ordered.loc[ordered[dimension].astype(str).str.contains(
+            search.strip(), case=False, regex=False, na=False)]
+    return ordered.head(limit).reset_index(drop=True) if limit is not None else ordered.reset_index(drop=True)
+
+
+def _build_oe_soll_ist_table(result: pd.DataFrame, dimension: str,
+                              *, sort_by: str = "SOLL absteigend") -> pd.DataFrame:
+    """Full reporting table, including totals across every filtered unit."""
+    table = _select_oe_soll_ist_chart_rows(result, dimension, sort_by=sort_by, limit=None).copy()
+    table["Erfüllungsgrad (%)"] = (table["IST"] / table["SOLL"].where(table["SOLL"].gt(0)) * 100).round(1)
+    totals = table[["IST", "SOLL", "Delta"]].sum()
+    total_row = {dimension: "Gesamt (alle Einheiten)", **totals.to_dict(),
+                 "Erfüllungsgrad (%)": round(100 * totals["IST"] / totals["SOLL"], 1)
+                 if totals["SOLL"] > 0 else float("nan")}
+    return pd.concat([table, pd.DataFrame([total_row])], ignore_index=True)
+
+
+def _build_oe_soll_ist_export_bytes(result: pd.DataFrame, dimension: str,
+                                      metric: str,
+                                      other_result: pd.DataFrame | None = None) -> bytes:
+    """Export full OE and cluster lists in a simple chart-ready layout."""
+    if metric not in {"MAK", "Köpfe"}:
+        raise ValueError(f"Unsupported metric: {metric}")
+    table = _build_oe_soll_ist_table(result, dimension)
+    total = table.iloc[-1]
+    summary = pd.DataFrame([
+        ("Kennzahl", metric), ("Ebene", dimension), ("Einheiten", len(result)),
+        ("IST gesamt", total["IST"]), ("SOLL gesamt", total["SOLL"]),
+        ("Delta gesamt", total["Delta"]),
+        ("Erfüllungsgrad gesamt (%)", total["Erfüllungsgrad (%)"]),
+        ("Datenbasis", "Gefilterter Bestand; bereinigte Planstellen und Reporting-Ausschlüsse"),
+    ], columns=["Information", "Wert"])
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        summary.to_excel(writer, sheet_name="00_Zusammenfassung", index=False)
+        table.to_excel(writer, sheet_name="01_OE" if dimension == "Organisationseinheit"
+                       else "01_OE_Cluster", index=False)
+        results = {dimension: result}
+        if other_result is not None:
+            other_dimension = ("OE-Cluster" if dimension == "Organisationseinheit"
+                               else "Organisationseinheit")
+            results[other_dimension] = other_result
+        for level, sheet in (("Organisationseinheit", "02_OE_Ist_Soll"),
+                             ("OE-Cluster", "03_Cluster_Ist_Soll")):
+            if level in results:
+                chart_table = _select_oe_soll_ist_chart_rows(
+                    results[level], level, sort_by="Name A–Z", limit=None)
+                chart_table[[level, "IST", "SOLL"]].rename(
+                    columns={level: "Beschriftung", "IST": "Ist", "SOLL": "Soll"}
+                ).to_excel(writer, sheet_name=sheet, index=False)
+    return buffer.getvalue()
+
+
+def _render_oe_soll_ist_comparison(snapshot_df: pd.DataFrame, metric: str,
+                                    *, print_mode: bool = False) -> None:
+    st.subheader("Soll und Ist je OE / OE-Cluster", divider=True)
+    st.caption("Datenbasis: gefilterter Bestand, bereinigte Planstellen und Reporting-Ausschlüsse.")
+    dimensions = [column for column in ("Organisationseinheit", "OE-Cluster")
+                  if column in snapshot_df.columns]
+    if not dimensions:
+        st.info("Keine OE-Zuordnung verfügbar.")
+        return
+    if print_mode:
+        selected_dimensions = dimensions
+    else:
+        selected_dimensions = [st.radio("Ebene", dimensions, horizontal=True,
+                                        key=f"oe_soll_ist_{metric}_dimension")]
+    for dimension in selected_dimensions:
+        if print_mode:
+            st.markdown(f"#### {dimension}")
+        result = _build_oe_soll_ist_comparison(snapshot_df, dimension, metric)
+        if result.empty:
+            st.info(f"Keine Daten für {dimension} verfügbar.")
+            continue
+        if print_mode:
+            sort_by, search, limit = "SOLL absteigend", "", 12
+        else:
+            control_a, control_b, control_c = st.columns([1, 1, 1])
+            key_prefix = f"oe_soll_ist_{metric}_{dimension}"
+            with control_a:
+                sort_by = st.selectbox("Sortierung", ["SOLL absteigend", "Größte Unterdeckung", "Name A–Z"],
+                                       key=f"{key_prefix}_sort")
+            with control_b:
+                search = st.text_input("Im Diagramm suchen", key=f"{key_prefix}_search")
+            with control_c:
+                limit_option = st.selectbox("Balken im Diagramm", [10, 20, 50, "Alle"], index=1,
+                                            key=f"{key_prefix}_limit")
+                limit = None if limit_option == "Alle" else int(limit_option)
+        chart_rows = _select_oe_soll_ist_chart_rows(
+            result, dimension, sort_by=sort_by, search=search, limit=limit)
+        if print_mode:
+            st.caption(f"Druckansicht: {len(chart_rows)} von {len(result)} Einheiten. "
+                       "Die Gesamtsumme umfasst alle Einheiten des aktuellen Filters.")
+        else:
+            st.caption(f"Diagramm: {len(chart_rows)} von {len(result)} Einheiten. "
+                       "Tabelle und Excel-Export enthalten alle Einheiten des aktuellen Filters.")
+        if chart_rows.empty:
+            st.info("Keine Einheit entspricht der Diagrammsuche.")
+        else:
+            fig = create_comparison_chart(chart_rows, dimension, print_mode=print_mode,
+                                          decimals=0 if metric == "Köpfe" else 1)
+            fig.update_yaxes(automargin=True)
+            st.plotly_chart(fig, use_container_width=True,
+                            key=f"oe_soll_ist_{metric}_{dimension}_chart")
+        if print_mode:
+            table = _build_oe_soll_ist_table(chart_rows, dimension)
+            table.loc[table.index[-1], ["IST", "SOLL", "Delta", "Erfüllungsgrad (%)"]] = (
+                _build_oe_soll_ist_table(result, dimension).iloc[-1][
+                    ["IST", "SOLL", "Delta", "Erfüllungsgrad (%)"]].to_numpy())
+        else:
+            table = _build_oe_soll_ist_table(result, dimension, sort_by=sort_by)
+        dataframe_compat(table, width="stretch", hide_index=True)
+        if not print_mode:
+            export_name = "OE" if dimension == "Organisationseinheit" else "OE_Cluster"
+            other_dimension = "OE-Cluster" if dimension == "Organisationseinheit" else "Organisationseinheit"
+            other_result = (_build_oe_soll_ist_comparison(snapshot_df, other_dimension, metric)
+                            if other_dimension in dimensions else None)
+            lazy_excel_download_button_compat(
+                label="Vollständige OE-Auswertung als Excel herunterladen",
+                data_builder=lambda result=result, dimension=dimension, metric=metric,
+                    other_result=other_result: _build_oe_soll_ist_export_bytes(
+                        result, dimension, metric, other_result),
+                file_name=f"Kompakt_Soll_Ist_{metric}_{export_name}.xlsx",
+                mime=_EXCEL_MIME,
+                key=f"download_oe_soll_ist_{metric}_{export_name}",
+                fingerprint=dataframe_export_fingerprint(
+                    result, dimension, metric,
+                    dataframe_export_fingerprint(other_result) if other_result is not None else ""),
+                width="stretch",
+            )
 
 
 # =============================================================================
@@ -5478,19 +5645,17 @@ def _render_ist_vs_soll_mak_tab_clean(df: pd.DataFrame, print_mode: bool = False
     total_soll = float(_kpi_comp["SOLL_MAK_View"].sum()) if "SOLL_MAK_View" in _kpi_comp.columns else get_soll_mak(df)
     delta = total_ist - total_soll
 
-    # Breakdown-Tabellen unten sollen zur Top-Kachel passen (dieselbe Summe je
-    # Dimension aufaddiert). _kpi_comp traegt bereits die exklusions- und
-    # dedup-bereinigten Werte (IST_MAK/SOLL_MAK_View) mit identischem Index wie
-    # df -- hier per Index auf df gespiegelt, damit render_single_comparison()
-    # sie wie jede andere Spalte gruppieren/summieren kann.
+    # Breakdown-Tabellen unten sollen zur Top-Kachel passen. Der gefilterte
+    # Snapshot kann lueckenhafte Quellindizes tragen, waehrend die planstellennahe
+    # Basis ihren Index zuruecksetzt. Die Werte deshalb positionsgetreu zuweisen.
     df = df.copy()
     if "IST_MAK" in _kpi_comp.columns:
-        df["IST_MAK_View"] = _kpi_comp["IST_MAK"]
+        df["IST_MAK_View"] = _kpi_comp["IST_MAK"].to_numpy()
         ist_mak_col = "IST_MAK_View"
     else:
         ist_mak_col = next((c for c in ("MAK_Reporting", "MAK_Calculated", "mak", "MAK") if c in df.columns), "FTE_assigned")
     if "SOLL_MAK_View" in _kpi_comp.columns:
-        df["SOLL_MAK_View"] = _kpi_comp["SOLL_MAK_View"]
+        df["SOLL_MAK_View"] = _kpi_comp["SOLL_MAK_View"].to_numpy()
         soll_mak_col = "SOLL_MAK_View"
     else:
         soll_mak_col = "Soll_FTE"
@@ -5512,6 +5677,8 @@ def _render_ist_vs_soll_mak_tab_clean(df: pd.DataFrame, print_mode: bool = False
             {"title": "Fulfillment rate", "value": format_percent(erfuellungsgrad), "subtitle": "Current / target", "icon": "📊", "status": status},
         ]
     render_kpi_cards_styled(kpis)
+
+    _render_oe_soll_ist_comparison(df, "MAK", print_mode=print_mode)
 
     if print_mode:
         st.markdown("<div style='page-break-after: always;'></div>", unsafe_allow_html=True)
@@ -5630,15 +5797,18 @@ def analyze_ist_vs_soll_eur_data(df: pd.DataFrame) -> dict:
 # IST vs SOLL KÖPFE
 # =============================================================================
 
-def _build_soll_ist_pivot_raw_logic(use_max_eg: bool = True):
+def _build_soll_ist_pivot_raw_logic(use_max_eg: bool = True, snapshot_df: pd.DataFrame | None = None):
     """
-    Roh-nahe Soll-Ist-Logik fuer den Koepfe-Vergleich.
-
-    Sollkapa 0,01 bleibt fuer diesen Tab unveraendert. Deep-Dive-Exklusionen
-    werden in Variante B angewendet: ausgeschlossene Personen/OEs entfallen
-    zusammen mit ihrer Planstelle vollstaendig aus der Analyse.
+    Soll-Ist-Logik fuer den Koepfe-Vergleich. Die Dashboard-Seite uebergibt
+    denselben gefilterten Reporting-Snapshot wie die MAK-Ansicht. Ohne Snapshot
+    bleibt der alte Rohdatenpfad nur fuer eigenstaendige Audits erreichbar.
     """
-    result = build_soll_ist_koepfe_result(use_max_eg=use_max_eg)
+    if snapshot_df is not None:
+        result = _build_soll_ist_koepfe_from_snapshot(snapshot_df, use_max_eg=use_max_eg)
+    else:
+        # Keep the standalone raw-data audit callable, but the dashboard always
+        # supplies its filtered, centrally prepared snapshot below.
+        result = build_soll_ist_koepfe_result(use_max_eg=use_max_eg)
     return (
         result["pivot"],
         result["soll_order"],
@@ -5649,6 +5819,80 @@ def _build_soll_ist_pivot_raw_logic(use_max_eg: bool = True):
         result["n_no_soll_eg"],
         result["no_soll_eg_row"],
         result["summary"],
+    )
+
+
+def _build_soll_ist_koepfe_from_snapshot(snapshot_df: pd.DataFrame, *, use_max_eg: bool = True) -> dict:
+    """Build the heads matrix from the same reporting rows and exclusions as MAK."""
+    from config.settings import TARIFF_GROUPS
+
+    comp = build_compact_compensation_planlevel_df(snapshot_df)
+    empty = pd.DataFrame(index=pd.Index([], name="Soll-EG"))
+    if comp.empty:
+        return dict(pivot=empty, soll_order=[], ist_eg_cols=[],
+                    IST_UNBESETZT="Unbesetzt", IST_NOT_FOUND="Nicht gefunden",
+                    work_df=pd.DataFrame(), n_no_soll_eg=0,
+                    no_soll_eg_row=pd.Series(dtype=int),
+                    summary={key: 0 for key in (
+                        "regular_total", "regular_occupied", "regular_vacant",
+                        "matrix_not_found", "matrix_occupied", "technical_total",
+                        "technical_9xxx_total", "technical_non9xxx_total",
+                        "technical_non9xxx_occupied")})
+
+    # Use positional alignment: filtered snapshots may retain sparse source indices.
+    # comp already applies MAK's deduplication and reporting exclusion rules.
+    comp = comp.reset_index(drop=True)
+    work = snapshot_df.reset_index(drop=True).copy()
+    work["_Soll_EG_H"] = comp["Soll_Entgeltgruppe_H"].fillna("").replace("Nicht zugeordnet", "")
+    work["_Soll_EG_I"] = comp["Soll_Entgeltgruppe_I"].fillna("").replace("Nicht zugeordnet", "")
+    work["_Soll_EG"] = work["_Soll_EG_I"] if use_max_eg else work["_Soll_EG_H"]
+    ist_head = pd.to_numeric(comp["IST_Kopf"], errors="coerce").fillna(0).gt(0)
+    ist_grade = comp["Ist_Entgeltgruppe"].fillna("Nicht zugeordnet")
+    work["_Ist_EG"] = ist_grade.where(ist_head, "Unbesetzt")
+    work.loc[ist_head & ist_grade.eq("Nicht zugeordnet"), "_Ist_EG"] = "Nicht gefunden"
+
+    planned = pd.to_numeric(comp["SOLL_Planstellen_View"], errors="coerce").fillna(0).gt(0)
+    regular = work.loc[planned].copy()
+    invalid = {"", "NAN", "NONE", "NICHT ZUGEORDNET"}
+    no_soll = (regular["_Soll_EG_H"].astype(str).str.upper().isin(invalid)
+               & regular["_Soll_EG_I"].astype(str).str.upper().isin(invalid))
+    no_soll_df = regular.loc[no_soll]
+    matrix = regular.loc[~no_soll].copy()
+    no_soll_eg_row = no_soll_df.loc[
+        ~no_soll_df["_Ist_EG"].isin(["Unbesetzt", "Nicht gefunden"]), "_Ist_EG"
+    ].value_counts()
+    pivot = matrix.groupby(["_Soll_EG", "_Ist_EG"]).size().unstack(fill_value=0)
+    eg_order = {group: idx for idx, group in enumerate(TARIFF_GROUPS)}
+    ist_cols = sorted([col for col in pivot.columns if col not in {"Unbesetzt", "Nicht gefunden"}],
+                      key=lambda group: eg_order.get(group, 999))
+    if not pivot.empty:
+        pivot = pivot[ist_cols + [col for col in ("Unbesetzt", "Nicht gefunden") if col in pivot]]
+        pivot["Gesamt"] = pivot.sum(axis=1)
+        pivot = pivot.loc[sorted(pivot.index, key=lambda group: eg_order.get(group, 999))]
+    else:
+        pivot["Gesamt"] = pd.Series(dtype=int)
+    pivot.index.name = "Soll-EG"
+
+    technical = comp["Is_Technical_Position"].fillna(False).astype(bool)
+    org_code = work.get("Kürzel OrgEinheit", pd.Series("", index=work.index))
+    org_code = org_code.fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+    technical_9xxx = technical & org_code.str.fullmatch(r"9\d{3}").fillna(False)
+    return dict(
+        pivot=pivot, soll_order=pivot.index.tolist(), ist_eg_cols=ist_cols,
+        IST_UNBESETZT="Unbesetzt", IST_NOT_FOUND="Nicht gefunden",
+        work_df=matrix, n_no_soll_eg=int(no_soll.sum()),
+        no_soll_eg_row=no_soll_eg_row,
+        summary={
+            "regular_total": len(regular),
+            "regular_occupied": int((regular["_Ist_EG"] != "Unbesetzt").sum()),
+            "regular_vacant": int((regular["_Ist_EG"] == "Unbesetzt").sum()),
+            "matrix_not_found": int((matrix["_Ist_EG"] == "Nicht gefunden").sum()),
+            "matrix_occupied": int((~matrix["_Ist_EG"].isin(["Unbesetzt", "Nicht gefunden"])).sum()),
+            "technical_total": int(technical.sum()),
+            "technical_9xxx_total": int(technical_9xxx.sum()),
+            "technical_non9xxx_total": int((technical & ~technical_9xxx).sum()),
+            "technical_non9xxx_occupied": int((technical & ~technical_9xxx & ist_head).sum()),
+        },
     )
 
 
@@ -6245,6 +6489,25 @@ def _format_fit_summary_for_display(fit_summary_df: pd.DataFrame) -> pd.DataFram
     return display
 
 
+def _build_koepfe_scope_bridge(snapshot_df: pd.DataFrame, work_df: pd.DataFrame,
+                                graded_positions: int, no_target_grade: int,
+                                summary: dict) -> dict[str, int] | None:
+    """Reconcile the pay-grade subset with the full OE/cluster reporting scope."""
+    comp = build_compact_compensation_planlevel_df(snapshot_df)
+    if comp.empty:
+        return None
+    regular_filled = int(summary["regular_occupied"])
+    return {
+        "graded_positions": int(graded_positions),
+        "no_target_grade": int(no_target_grade),
+        "all_positions": int(comp["SOLL_Planstellen_View"].sum()),
+        "graded_filled": int(work_df["_Ist_EG"].ne("Unbesetzt").sum()),
+        "regular_filled": regular_filled,
+        "outside_regular": int(comp["IST_Kopf"].sum()) - regular_filled,
+        "all_filled": int(comp["IST_Kopf"].sum()),
+    }
+
+
 def render_ist_soll_koepfe_tab(df: pd.DataFrame, print_mode: bool = False):
     """
     Rendert den 'IST vs SOLL Köpfe'-Tab.
@@ -6259,7 +6522,7 @@ def render_ist_soll_koepfe_tab(df: pd.DataFrame, print_mode: bool = False):
     # und alle darauf aufbauenden Analysen (KPI-Karten, Fit-Chart, Detailbereich) nutzen ohnehin
     # H und I direkt als Spanne - dieser Wert dient nur noch der internen Pivot-Konstruktion in
     # der Engine, kein Nutzer-Toggle mehr noetig.
-    pivot, soll_order, ist_eg_cols, IST_UNBESETZT, IST_NOT_FOUND, work_df, n_no_soll_eg, no_soll_eg_row, summary = _build_soll_ist_pivot_raw_logic(use_max_eg=True)
+    pivot, soll_order, ist_eg_cols, IST_UNBESETZT, IST_NOT_FOUND, work_df, n_no_soll_eg, no_soll_eg_row, summary = _build_soll_ist_pivot_raw_logic(use_max_eg=True, snapshot_df=df)
 
     if pivot is None:
         st.warning(t("compact.ist_soll_heads.warning.missing_target_column"))
@@ -6326,6 +6589,18 @@ def render_ist_soll_koepfe_tab(df: pd.DataFrame, print_mode: bool = False):
     ]
     st.markdown(t("compact.ist_soll_heads.summary.heading"))
     render_kpi_cards_styled(kpis)
+    bridge = _build_koepfe_scope_bridge(df, work_df, total_pl, n_no_soll_eg, summary)
+    if bridge is not None:
+        st.caption(t(
+            "compact.ist_soll_heads.summary.oe_bridge",
+            graded=bridge["graded_positions"],
+            no_grade=bridge["no_target_grade"],
+            all_positions=bridge["all_positions"],
+            regular_filled=bridge["regular_filled"],
+            outside_regular=bridge["outside_regular"],
+            all_filled=bridge["all_filled"],
+        ))
+    _render_oe_soll_ist_comparison(df, "Köpfe", print_mode=print_mode)
     st.markdown("")
 
     # Blaue Info-Box steht bewusst ZWISCHEN den Karten und dem Details-Expander - sie ist ein
@@ -7417,7 +7692,7 @@ def main():
             page_break()
 
             section_title("IST vs SOLL Köpfe", "📋", anchor="ist-vs-soll-koepfe")
-            render_ist_soll_koepfe_tab(prepared_df, print_mode=True)
+            render_ist_soll_koepfe_tab(filtered_df, print_mode=True)
             page_break()
 
             section_title("IST vs SOLL MAK Vergleich", "📉", anchor="ist-vs-soll-mak")
@@ -7441,10 +7716,8 @@ def main():
 
             with ist_soll_tab:
                 if metric_view == "Köpfe":
-                    # prepared_df (not filtered_df) wird verwendet, damit vakante
-                    # Planstellen enthalten sind (Geschlecht-/Arbeitszeit-Filter
-                    # wuerden leere Person-Zeilen herausfiltern).
-                    render_ist_soll_koepfe_tab(prepared_df)
+                    # Dieselbe gefilterte Snapshot-Basis wie in der MAK-Ansicht.
+                    render_ist_soll_koepfe_tab(filtered_df)
                 else:
                     render_ist_vs_soll_mak_tab(filtered_df)
 

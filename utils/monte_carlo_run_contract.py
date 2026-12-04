@@ -170,6 +170,12 @@ def finalize_run_packets(plan: RunPlan, runs: Sequence[Mapping[str, Any]]) -> di
            for version, snapshot in zip(versions, snapshots)):
         result["org_filter_snapshot_version"] = 1
         result["org_filter_snapshots"] = snapshots
+    intermediate = [run["packet"].get("org_intermediate_age_snapshot") for run in ordered]
+    intermediate_versions = [run["packet"].get("org_intermediate_age_version") for run in ordered]
+    if all(version == 1 and isinstance(blob, bytes)
+           for version, blob in zip(intermediate_versions, intermediate)):
+        result["org_intermediate_age_version"] = 1
+        result["org_intermediate_age_snapshots"] = intermediate
     event_blobs = [run["packet"].get("org_departure_events") for run in ordered]
     event_versions = [run["packet"].get("org_departure_events_version") for run in ordered]
     if all(version == 1 and isinstance(blob, bytes)

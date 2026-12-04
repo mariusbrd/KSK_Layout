@@ -314,7 +314,7 @@ def test_compact_soll_ist_heads_runtime_text_is_localized_in_english(monkeypatch
     monkeypatch.setattr(
         module,
         "_build_soll_ist_pivot_raw_logic",
-        lambda use_max_eg=True: (
+        lambda use_max_eg=True, snapshot_df=None: (
             pivot,
             ["E10"],
             ["E10"],
@@ -339,7 +339,9 @@ def test_compact_soll_ist_heads_runtime_text_is_localized_in_english(monkeypatch
     monkeypatch.setattr(module.st, "plotly_chart", lambda *args, **kwargs: None)
     monkeypatch.setattr(module.st, "selectbox", lambda label, options, **kwargs: options[0])
     monkeypatch.setattr(module.st, "radio", lambda label, options, **kwargs: captured["radios"].append((label, options)) or options[0])
-    monkeypatch.setattr(module.st, "columns", lambda *args, **kwargs: [DummyContext(), DummyContext()])
+    monkeypatch.setattr(module.st, "columns", lambda widths, **kwargs: [
+        DummyContext() for _ in range(widths if isinstance(widths, int) else len(widths))
+    ])
     monkeypatch.setattr(
         module.st,
         "expander",

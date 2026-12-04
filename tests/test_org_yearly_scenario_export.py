@@ -130,6 +130,14 @@ def test_missing_per_seed_reporting_values_fail_closed():
         build_scenario_stock_slide(summary, view, ensemble, metric="MAK")
 
 
+def test_full_slide_can_be_projected_to_identical_short_path():
+    summary, view, ensemble, year = _case()
+    full = build_scenario_stock_slide(summary, view, ensemble, metric="MAK")
+    short = full.loc[:, [column for column in full.columns
+                         if not isinstance(column, int) or column <= year]].copy()
+    pd.testing.assert_frame_equal(short, full.loc[:, short.columns])
+
+
 def test_oe_summary_has_all_four_views_and_matching_reference_values():
     summary, _, ensemble, _ = _case()
     annual = summary["stock_reconciliation"]["annual"]
@@ -153,6 +161,85 @@ def test_oe_summary_has_all_four_views_and_matching_reference_values():
                       "Geringste Fluktuation"].notna().all()
     single = build_oe_summary(summary, view)
     assert list(single.columns) == ["Kennzahl / Information", "Einheit", "Einzellauf"]
+
+
+def test_intermediate_summary_uses_bridge_stock_and_omits_uncertified_age():
+    summary, _, ensemble, year = _case()
+    if year >= pd.Timestamp(summary["metadata"]["target_date"]).year:
+        pytest.skip("Fixture has no intermediate year")
+    annual = summary["stock_reconciliation"]["annual"]
+    oe = annual.loc[annual.Ebene.eq("Organisationseinheit"), "Organisation"].iloc[0]
+    view = {"level": "Organisationseinheit", "organizations": [oe]}
+    matrix = build_oe_summary(summary, view, ensemble,
+                              horizon_date=pd.Timestamp(year, 12, 31))
+    expected = annual.loc[annual.Ebene.eq("Organisationseinheit")
+                          & annual.Organisation.eq(oe)
+                          & annual.Jahr.eq(year)
+                          & annual.Art.eq("Jahresstichtag"), "Bestand-MAK"].iloc[0]
+    stock = matrix.loc[matrix["Kennzahl / Information"].eq("Bestand am Zielstichtag")
+                       & matrix.Einheit.eq("MAK"), "Geringste Fluktuation"].iloc[0]
+    assert stock == pytest.approx(expected)
+    ages = matrix.loc[matrix["Kennzahl / Information"].eq("Durchschnittsalter am Zielstichtag"),
+                      "Mittelwert"]
+    assert ages.isna().all()
+
+
+def test_intermediate_people_certify_snapshots_before_calculating_age():
+    from utils.org_yearly_summary_export import _intermediate_people, _age
+
+    baseline = pd.DataFrame({
+        "PersNr": [1, 2, 3], "GebDatum": pd.to_datetime([
+            "1980-01-01", "1990-01-01", "2000-01-01"]),
+        "Organisationseinheit": ["A", "A", "B"], "Is_Vacant": [False] * 3,
+    })
+    frames = [baseline.loc[baseline.PersNr.isin([2, 3])].copy(), baseline.copy()]
+    ensemble = {"count": 2, "org_intermediate_age_version": 1,
+                "org_intermediate_age_snapshots": [
+                    zlib.compress(pickle.dumps(frame, protocol=pickle.HIGHEST_PROTOCOL))
+                    for frame in frames],
+                "statistics": {"departure_stock_samples": [
+                    ("2031-12-31", "Organisationseinheit", "A", "heads", [1, 2])]}}
+    summary = {"stock_basis": {"baseline_snapshot": baseline}}
+    frames = _intermediate_people(summary, ensemble, pd.Timestamp("2031-12-31"),
+                                  "Organisationseinheit", ["A"])
+    assert [set(frame.PersNr) for frame in frames] == [{2, 3}, {1, 2, 3}]
+    assert _age(frames[0], "Organisationseinheit", {"A"}, pd.Timestamp("2031-12-31")) == pytest.approx(
+        (pd.Timestamp("2031-12-31") - pd.Timestamp("1990-01-01")).days / 365.25)
+    ensemble["statistics"]["departure_stock_samples"][0] = (
+        "2031-12-31", "Organisationseinheit", "A", "heads", [2, 2])
+    with pytest.raises(ValueError, match="weicht"):
+        _intermediate_people(summary, ensemble, pd.Timestamp("2031-12-31"),
+                             "Organisationseinheit", ["A"])
+
+
+def test_real_long_run_reconstructs_intermediate_age():
+    from test_monte_carlo_parameter_ui import _compact_app
+
+    app = _compact_app(2, "2036-12-31")
+    app.session_state["test_start_simulation"] = True
+    app.run()
+    assert not app.exception
+    summary = app.session_state["compact_sim_event_summary"]
+    ensemble = app.session_state["monte_carlo_ensemble_result"]
+    level = "Organisationseinheit"
+    groups = sorted(summary["stock_reconciliation"]["annual"].loc[
+        lambda frame: frame.Ebene.eq(level) & frame.Art.eq("Ausgangsstichtag"),
+        "Organisation"].tolist())
+    matrix = build_oe_summary(summary, {"level": level, "organizations": groups},
+                              ensemble, horizon_date=pd.Timestamp("2031-12-31"))
+    ages = matrix.loc[matrix["Kennzahl / Information"].eq("Durchschnittsalter am Zielstichtag"),
+                      "Mittelwert"]
+    assert ages.notna().all()
+    cluster_groups = sorted(summary["stock_reconciliation"]["annual"].loc[
+        lambda frame: frame.Ebene.eq("OE-Cluster") & frame.Art.eq("Ausgangsstichtag"),
+        "Organisation"].tolist())
+    cluster_matrix = build_oe_summary(
+        summary, {"level": "OE-Cluster", "organizations": cluster_groups},
+        ensemble, horizon_date=pd.Timestamp("2031-12-31"))
+    cluster_ages = cluster_matrix.loc[
+        cluster_matrix["Kennzahl / Information"].eq("Durchschnittsalter am Zielstichtag"),
+        "Mittelwert"]
+    assert cluster_ages.notna().all()
 
 
 def test_empty_seed_does_not_erase_age_of_typical_complete_run():

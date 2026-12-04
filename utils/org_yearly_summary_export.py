@@ -59,6 +59,52 @@ def _oe_multiple_counts(frame: pd.DataFrame, level: str, groups: set[str],
     return int(group_heads - unique_heads)
 
 
+def _intermediate_people(summary: dict, ensemble: dict, target: pd.Timestamp,
+                         level: str, groups: list[str]) -> list[pd.DataFrame] | None:
+    """Read exact intermediate position snapshots and certify their group counts."""
+    if target != pd.Timestamp(2031, 12, 31):
+        return None
+    blobs = ensemble.get("org_intermediate_age_snapshots")
+    if (ensemble.get("org_intermediate_age_version") != 1 or not isinstance(blobs, list)
+            or len(blobs) != ensemble["count"]):
+        return None
+    stock = ensemble.get("statistics", {}).get("departure_stock_samples")
+    if not isinstance(stock, list):
+        raise ValueError("Jährliche Laufbestände für das Zwischenalter fehlen")
+    date = target.date().isoformat()
+    expected = {}
+    for row_date, row_level, group, metric, values in stock:
+        if (row_date, row_level, metric) != (date, level, "heads"):
+            continue
+        name = "Nicht zugeordnet" if group in {"Unclustered", "UNMAPPED", "Unmapped"} else str(group)
+        if name in groups:
+            current = expected.setdefault(name, [0.0] * ensemble["count"])
+            for index, value in enumerate(values):
+                current[index] += float(value)
+    if not expected:
+        raise ValueError("Bestandswerte für das Zwischenalter fehlen")
+    result = []
+    for index, blob in enumerate(blobs):
+        survivors = decode_snapshot(blob)
+        if not {"PersNr", "GebDatum", "Is_Vacant", level}.issubset(survivors):
+            raise ValueError("Personensnapshot für das Zwischenalter ist unvollständig")
+        survivors = survivors.loc[survivors["Is_Vacant"].ne(True)].copy()
+        if level == "OE-Cluster":
+            mapping = summary.get("cluster_mapping", {}).get("oe_map", {})
+            survivors[level] = survivors["Organisationseinheit"].map(mapping).fillna(
+                "Nicht zugeordnet")
+        survivors["_id"] = normalize_persnr(survivors["PersNr"])
+        for group in groups:
+            actual = survivors.loc[survivors[level].astype(str).eq(group), "_id"].nunique()
+            certified = expected.get(group, [0.0] * ensemble["count"])[index]
+            if not math.isclose(actual, certified, abs_tol=1e-6):
+                raise ValueError(
+                    f"Personenbestand am {date} weicht für {group} vom Jahresbestand ab: "
+                    f"{actual} Personen, {certified} im Jahresbestand (Lauf {index + 1})")
+        result.append(survivors)
+    return result
+
+
 def _seed_headlines(summary, ensemble, level, groups, end_year, metric):
     count = ensemble["count"]
     sources = ensemble["statistics"].get("departure_rate_inputs_by_seed")
@@ -122,14 +168,18 @@ def _seed_headlines(summary, ensemble, level, groups, end_year, metric):
 
 
 def build_oe_summary(summary: dict, view: dict, ensemble: dict | None = None,
-                     *, snapshot_frames: list[pd.DataFrame] | None = None) -> pd.DataFrame:
+                     *, snapshot_frames: list[pd.DataFrame] | None = None,
+                     horizon_date=None) -> pd.DataFrame:
     """Rows are metadata/KPIs; columns are consolidated and whole-run views."""
     level = view["level"]
     groups = list(dict.fromkeys(map(str, view["organizations"])))
     if not groups:
         raise ValueError("Keine Organisationen für die OE-Zusammenfassung gewählt")
     base = pd.Timestamp(summary["metadata"]["base_date"]).normalize()
-    target = pd.Timestamp(summary["metadata"]["target_date"]).normalize()
+    final_target = pd.Timestamp(summary["metadata"]["target_date"]).normalize()
+    target = pd.Timestamp(horizon_date).normalize() if horizon_date is not None else final_target
+    if target > final_target or target < base:
+        raise ValueError("Der Exportstichtag liegt außerhalb des berechneten Verlaufs")
     year = target.year
     columns = (["Mittelwert", "P10", "P90", "Geringste Fluktuation",
                 "Typischer Einzellauf", "Höchste Fluktuation"] if ensemble else ["Einzellauf"])
@@ -171,14 +221,25 @@ def build_oe_summary(summary: dict, view: dict, ensemble: dict | None = None,
         frames = snapshot_frames if snapshot_frames is not None else [decode_snapshot(blob) for blob in blobs]
         if len(frames) != count:
             raise ValueError("Unvollständige OE-Zielsnapshots für die Altersauswertung")
-        future_age = [_age(frame, level, set(groups), target, cluster_map) for frame in frames]
-        future_multiple = [_oe_multiple_counts(frame, level, set(groups), cluster_map)
-                           for frame in frames]
-        reference_age = _age(final, level, set(groups), target, cluster_map)
-        if ((future_age[0] is None) != (reference_age is None)
-                or (future_age[0] is not None and not math.isclose(
-                    future_age[0], reference_age, rel_tol=0, abs_tol=1e-9))):
-            raise ValueError("Durchschnittsalter weicht vom Referenzlauf ab")
+        if target == final_target:
+            future_age = [_age(frame, level, set(groups), target, cluster_map) for frame in frames]
+            future_multiple = [_oe_multiple_counts(frame, level, set(groups), cluster_map)
+                               for frame in frames]
+            reference_age = _age(final, level, set(groups), target, cluster_map)
+            if ((future_age[0] is None) != (reference_age is None)
+                    or (future_age[0] is not None and not math.isclose(
+                        future_age[0], reference_age, rel_tol=0, abs_tol=1e-9))):
+                raise ValueError("Durchschnittsalter weicht vom Referenzlauf ab")
+        else:
+            intermediate = _intermediate_people(summary, ensemble, target, level, groups)
+            if intermediate is None:
+                future_age = [None] * count
+                future_multiple = None
+            else:
+                future_age = [_age(frame, level, set(groups), target, cluster_map)
+                              for frame in intermediate]
+                future_multiple = [_oe_multiple_counts(frame, level, set(groups), cluster_map)
+                                   for frame in intermediate]
         valid_ages = [age for age in future_age if age is not None]
         age_values = {"Mittelwert": None, "P10": None, "P90": None}
         if valid_ages:
@@ -217,7 +278,7 @@ def build_oe_summary(summary: dict, view: dict, ensemble: dict | None = None,
         if metric == "Köpfe":
             add("Zusätzliche OE-Zählungen im Ausgangsbestand", metric,
                 {column: initial_multiple for column in columns})
-            if ensemble:
+            if ensemble and future_multiple is not None:
                 for label, values in (
                     ("Zusätzliche OE-Zählungen am Zielstichtag", future_multiple),
                     ("Rückgang zusätzlicher OE-Zählungen",
@@ -228,6 +289,9 @@ def build_oe_summary(summary: dict, view: dict, ensemble: dict | None = None,
                              "P90": stats["upper"]}
                     cells.update({column: values[index] for column, index in indices.items()})
                     add(label, metric, cells)
+            elif ensemble:
+                add("Zusätzliche OE-Zählungen am Zielstichtag", metric)
+                add("Rückgang zusätzlicher OE-Zählungen", metric)
             else:
                 add("Zusätzliche OE-Zählungen am Zielstichtag", metric,
                     {"Einzellauf": future_multiple[0]})
@@ -238,5 +302,6 @@ def build_oe_summary(summary: dict, view: dict, ensemble: dict | None = None,
         add("Durchschnittsalter am Zielstichtag", "Jahre", age_values)
         if ensemble:
             add("Läufe mit berechenbarem Zielalter", "Läufe",
-                {column: len(valid_ages) for column in columns})
+                {column: len(valid_ages) if target == final_target or future_multiple is not None else None
+                 for column in columns})
     return pd.DataFrame(rows)

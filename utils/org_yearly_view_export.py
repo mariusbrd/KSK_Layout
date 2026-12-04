@@ -269,11 +269,43 @@ def build_yearly_oe_bulk_zip(summary, view, *, stock=False, stock_view=None,
         raise ValueError("Keine Organisationen ausgewählt.")
     output = BytesIO()
     snapshot_frames = None
+    short_available = False
     age_ensemble = overview_ensemble if overview_ensemble is not None else monte_carlo_ensemble
     if age_ensemble is not None:
         from utils.monte_carlo_filtered_org import decode_snapshot
         snapshot_frames = [decode_snapshot(blob) for blob in
                            age_ensemble.get("org_filter_snapshots", [])]
+        target = pd.Timestamp((overview_summary or summary)["metadata"]["target_date"]).normalize()
+        cutoff = pd.Timestamp(2031, 12, 31)
+        short_available = target > cutoff
+        if short_available:
+            age_blobs = age_ensemble.get("org_intermediate_age_snapshots")
+            if (age_ensemble.get("org_intermediate_age_version") != 1
+                    or not isinstance(age_blobs, list)
+                    or len(age_blobs) != age_ensemble["count"]):
+                raise ValueError(
+                    "Durchschnittsalter zum 31.12.2031 fehlt; Monte-Carlo-Simulation bitte neu berechnen")
+
+    def add_2031_tables(tables, scoped_stock):
+        if not short_available or scoped_stock is None:
+            return tables
+        from utils.org_yearly_summary_export import build_oe_summary
+        from utils.org_yearly_scenario_export import build_scenario_stock_slide
+        source = overview_summary or summary
+        years = sorted({int(year) for year in source["stock_reconciliation"]["annual"]["Jahr"]})
+        full_view = {**scoped_stock, "years": years}
+        short_view = {**full_view, "years": [year for year in years if year <= 2031]}
+        full_slide = build_scenario_stock_slide(source, full_view, age_ensemble, metric="MAK")
+        short_slide = full_slide.loc[:, [column for column in full_slide.columns
+                                         if not isinstance(column, int) or column <= 2031]].copy()
+        short = {
+            "Zusammenfassung_2031": build_oe_summary(
+                source, short_view, age_ensemble, snapshot_frames=snapshot_frames,
+                horizon_date=pd.Timestamp(2031, 12, 31)),
+            "Bestand_MAK_2031": short_slide,
+        }
+        first = ("Bestand_Folienvorlage_MAK", "Bestand_Folienvorlage_Koepfe", "Zusammenfassung")
+        return {**{name: tables[name] for name in first if name in tables}, **short, **tables}
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         aggregate_view = _multiple_oe_view(view, organizations, dimension=dimension)
         aggregate_stock = (aggregate_view if stock else
@@ -285,6 +317,15 @@ def build_yearly_oe_bulk_zip(summary, view, *, stock=False, stock_view=None,
             snapshot_frames=snapshot_frames,
             overview_summary=overview_summary,
             overview_ensemble=overview_ensemble)
+        total_tables = add_2031_tables(total_tables, aggregate_stock)
+        if short_available:
+            total_context["Vergleichsstichtage"] = {
+                "Zwischenstichtag": "2031-12-31",
+                "Endstichtag": str(pd.Timestamp((overview_summary or summary)["metadata"]["target_date"]).date()),
+                "Laufauswahl": "Beide Stichtage verwenden dieselben vollständigen Simulationsläufe und dieselbe Szenarioauswahl des Endstichtags.",
+                "Bestand 2031": "Berichtswirksame Bestandsüberleitung derselben Simulationsläufe; die Jahresscheiben stimmen mit der Zehnjahresansicht überein.",
+                "Alter und Mehrfachzählungen 2031": "Aus einem eigenen Personensnapshot zum 31.12.2031 je Lauf berechnet und gegen den Jahresbestand je Cluster geprüft; für ältere Simulationsläufe ist eine Neuberechnung nötig.",
+            }
         total_context["Betrachtungsräume"] = (
             f"Gesamtauswertung der {len(organizations)} im ZIP enthaltenen {dimension}-Einheiten.")
         archive.writestr(
@@ -300,12 +341,15 @@ def build_yearly_oe_bulk_zip(summary, view, *, stock=False, stock_view=None,
                 snapshot_frames=snapshot_frames,
                 overview_summary=overview_summary,
                 overview_ensemble=overview_ensemble)
+            tables = add_2031_tables(tables, selected_stock)
+            if short_available:
+                context["Vergleichsstichtage"] = total_context["Vergleichsstichtage"]
             # The ordinary workbook also contains complete-run audit sheets.
             # These would disclose other OEs and mislabel aggregate figures as
             # belonging to this OE, so the bulk workbook retains scoped views.
             tables = {name: frame for name, frame in tables.items()
                       if ("Auswahl" in name or "auswahl" in name or
-                          "Folienvorlage" in name or name.startswith("Abgang_") or
+                          "Folienvorlage" in name or name in {"Zusammenfassung_2031", "Bestand_MAK_2031"} or name.startswith("Abgang_") or
                           name.startswith("Referenzlauf_Abgang_") or
                           name in {"Zusammenfassung", "Abgangsmatrizen_Verzeichnis", "Jahreszeiträume", "JahreszeitrÃ¤ume",
                                    "MC_Jahresbestand_Info", "MC_Jahresereignisse_Info"})}
